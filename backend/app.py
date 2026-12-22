@@ -69,12 +69,21 @@ app = FastAPI(
     version="1.0.0",
 )
 
+# The local web UI is same-origin and needs no CORS entry. Only the MakePlayingCards
+# injector reads this server cross-origin, and it only issues GET requests. Restricting
+# origins and methods keeps other public sites from reading /api/settings (API keys)
+# or issuing state-changing requests, even when Chrome grants loopback access.
+MPC_ALLOWED_ORIGINS = [
+    "https://www.makeplayingcards.com",
+    "https://makeplayingcards.com",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=MPC_ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET"],
+    allow_private_network=True,
 )
 
 # Application state
@@ -544,7 +553,12 @@ async def get_card_image(card_id: str):
     path = state.card_image_paths.get(card_id) or f"output/cards/{card_id}.png"
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="Image not found or not generated yet.")
-    return FileResponse(path, media_type="image/png", filename=f"{card_id}.png")
+    return FileResponse(
+        path,
+        media_type="image/png",
+        filename=f"{card_id}.png",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/cards/{card_id}/thumb")
@@ -592,11 +606,7 @@ async def get_mpc_injector_script():
     return Response(
         content=content,
         media_type="application/javascript",
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-        },
+        headers={"Cache-Control": "no-store"},
     )
 
 

@@ -7,6 +7,8 @@
 
 (async function () {
   const SERVER_URL = window.__MPC_SERVER_URL__ || "http://localhost:8000";
+  const FETCH_RETRY_DELAYS_MS = [500, 1500, 3000];
+  const FETCH_DELAY_MS = Math.max(0, Number(window.__MPC_FETCH_DELAY_MS__) || 50);
 
   // 1. Remove existing HUD if present
   const existingHud = document.getElementById("mpc-injector-hud");
@@ -65,7 +67,7 @@
   closeBtn.addEventListener("click", () => hud.remove());
 
   function setStatus(msg, progressPercent, detailLine) {
-    if (statusEl) statusEl.innerHTML = msg;
+    if (statusEl && msg !== undefined) statusEl.innerHTML = msg;
     if (barEl && progressPercent !== undefined) barEl.style.width = Math.min(100, Math.max(0, progressPercent)) + "%";
     if (detailsEl && detailLine) {
       const line = document.createElement("div");
@@ -73,6 +75,91 @@
       detailsEl.appendChild(line);
       detailsEl.scrollTop = detailsEl.scrollHeight;
     }
+  }
+
+  function isLoopbackUrl(url) {
+    try {
+      const host = new URL(url).hostname;
+      return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function toAlternateLoopbackUrl(url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname === "localhost") {
+        parsed.hostname = "127.0.0.1";
+        return parsed.toString();
+      }
+      if (parsed.hostname === "127.0.0.1") {
+        parsed.hostname = "localhost";
+        return parsed.toString();
+      }
+      return null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function getLoopbackPermissionState() {
+    if (!navigator.permissions || typeof navigator.permissions.query !== "function") {
+      return "unknown";
+    }
+    for (const permName of ["loopback-network", "local-network-access"]) {
+      try {
+        const status = await navigator.permissions.query({ name: permName });
+        if (status && status.state) {
+          return status.state;
+        }
+      } catch (e) {}
+    }
+    return "unknown";
+  }
+
+  // Fetches a loopback resource and reads its body inside the retry loop, so a
+  // mid-stream failure while reading a large 800 DPI PNG is retried too.
+  async function fetchLocal(url, label, read) {
+    let lastError = null;
+    for (let attempt = 0; attempt <= FETCH_RETRY_DELAYS_MS.length; attempt++) {
+      const targetUrl = attempt === 2 ? (toAlternateLoopbackUrl(url) || url) : url;
+      const fetchOptions = { mode: "cors", cache: "no-store" };
+      if (isLoopbackUrl(targetUrl)) {
+        fetchOptions.targetAddressSpace = "loopback";
+      }
+
+      try {
+        const resp = await fetch(targetUrl, fetchOptions);
+        if (resp.ok) {
+          return await read(resp);
+        }
+        if (resp.status >= 400 && resp.status < 500) {
+          throw new Error("HTTP " + resp.status + " for " + label);
+        }
+        lastError = new Error("HTTP " + resp.status + " for " + label);
+      } catch (err) {
+        if (err && typeof err.message === "string" && err.message.startsWith("HTTP 4")) {
+          throw err;
+        }
+        lastError = err;
+      }
+
+      if (attempt < FETCH_RETRY_DELAYS_MS.length) {
+        const nextAttempt = attempt + 2;
+        const totalAttempts = FETCH_RETRY_DELAYS_MS.length + 1;
+        setStatus(
+          undefined,
+          undefined,
+          "Retrying " + label + " (attempt " + nextAttempt + "/" + totalAttempts + ")..."
+        );
+        await new Promise((r) => setTimeout(r, FETCH_RETRY_DELAYS_MS[attempt]));
+      }
+    }
+
+    const permState = await getLoopbackPermissionState();
+    const lastErrMsg = lastError ? (lastError.message || String(lastError)) : "Unknown error";
+    throw new Error("Failed to fetch " + label + ": " + lastErrMsg + " (loopback-network: " + permState + ")");
   }
 
   // 3. Validation: Check if running on MakePlayingCards
@@ -96,8 +183,7 @@
   if (isSetupPage) {
     setStatus("📡 Fetching deck info to configure MakePlayingCards...", 25, "Reading /api/cards...");
     try {
-      const cardsResp = await fetch(SERVER_URL + "/api/cards", { mode: "cors" });
-      const deckData = await cardsResp.json();
+      const deckData = await fetchLocal(SERVER_URL + "/api/cards", "deck metadata", (r) => r.json());
       const totalCopies = (deckData.cards || []).reduce((sum, c) => sum + (c.copies || 1), 0);
 
       const brackets = [18, 36, 55, 72, 90, 108, 126, 144, 162, 180, 198, 216, 234, 396, 504, 612];
@@ -149,11 +235,7 @@
     // 5. Fetch deck data from local server
     setStatus("📡 Fetching cards from MPCWithGenerativeArt...", 10, "Requesting /api/cards...");
     
-    const cardsResp = await fetch(SERVER_URL + "/api/cards", { mode: "cors" });
-    if (!cardsResp.ok) {
-      throw new Error("Failed to fetch cards from " + SERVER_URL + " (Status: " + cardsResp.status + ")");
-    }
-    const deckData = await cardsResp.json();
+    const deckData = await fetchLocal(SERVER_URL + "/api/cards", "/api/cards", (r) => r.json());
     const cards = deckData.cards || [];
 
     if (cards.length === 0) {
@@ -176,12 +258,7 @@
         "Fetching 800 DPI image for " + card.card_name + "..."
       );
 
-      const imgResp = await fetch(imgUrl, { mode: "cors" });
-      if (!imgResp.ok) {
-        throw new Error("Failed to download image for " + card.card_name);
-      }
-
-      const blob = await imgResp.blob();
+      const blob = await fetchLocal(imgUrl, card.card_name, (r) => r.blob());
       const cleanName = card.card_name.replace(/[^a-zA-Z0-9_-]/g, "_");
 
       // Expand copies into distinct file entries for MPC slot autofill
@@ -192,6 +269,11 @@
       }
 
       downloadedCount++;
+
+      // Short pause between large loopback downloads to reduce network service pressure
+      if (FETCH_DELAY_MS > 0 && i < cards.length - 1) {
+        await new Promise((r) => setTimeout(r, FETCH_DELAY_MS));
+      }
     }
 
     setStatus("🚀 Uploading " + fileList.length + " cards to MakePlayingCards...", 65, "Dispatching files to MakePlayingCards uploader...");
