@@ -286,11 +286,53 @@ class TestFastAPIEndpoints(unittest.TestCase):
             os.remove(thumb_path)
 
     def test_mpc_injector_script_endpoint(self):
-        resp = client.get("/api/mpc/injector.js")
+        mpc_origin = "https://www.makeplayingcards.com"
+        resp = client.get("/api/mpc/injector.js", headers={"Origin": mpc_origin})
         self.assertEqual(resp.status_code, 200)
         self.assertIn("application/javascript", resp.headers["content-type"])
         self.assertIn("MPC Art Injector", resp.text)
-        self.assertEqual(resp.headers.get("access-control-allow-origin"), "*")
+        self.assertEqual(resp.headers.get("access-control-allow-origin"), mpc_origin)
+        self.assertEqual(resp.headers.get("cache-control"), "no-store")
+
+    def test_cors_rejects_unlisted_origin(self):
+        # Other public sites must not read the local server (GET /api/settings returns API keys)
+        resp = client.get("/api/settings", headers={"Origin": "https://evil.example"})
+        self.assertIsNone(resp.headers.get("access-control-allow-origin"))
+
+        preflight = client.options(
+            "/api/settings",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        self.assertEqual(preflight.status_code, 400)
+
+    def test_cors_private_network_preflight_for_mpc(self):
+        mpc_origin = "https://www.makeplayingcards.com"
+        preflight = client.options(
+            "/api/cards",
+            headers={
+                "Origin": mpc_origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(preflight.headers.get("access-control-allow-origin"), mpc_origin)
+        self.assertEqual(preflight.headers.get("access-control-allow-private-network"), "true")
+
+        # MakePlayingCards may only read, not change settings
+        post_preflight = client.options(
+            "/api/settings",
+            headers={
+                "Origin": mpc_origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(post_preflight.status_code, 400)
 
     def test_settings_transparent_text_boxes_endpoint(self):
         # 1. Check GET /api/settings has transparent_text_boxes
